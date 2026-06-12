@@ -1,0 +1,651 @@
+// ==================== ДЕТЕРМИНИРОВАННЫЙ RANDOM ОТ templateId ====================
+const templateSource = $('Prepare Clip Path').first().json || {};
+const templateId = Number(templateSource.templateId ?? 0);
+let seed = ((templateId + 1) * 2654435761) >>> 0;
+const originalRandom = Math.random;
+Math.random = function seededRandom() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+};
+
+try {
+  // ==================== ПОЛУЧЕНИЕ ДАННЫХ ИЗ ВХОДОВ ====================
+  const items = $input.all();
+  if (!items.length) throw new Error('No input items received');
+
+  const stdouts = items
+    .map((it) => it?.json?.stdout)
+    .filter((v) => typeof v === 'string' && v.trim().length > 0);
+
+  // === Извлекаем JSON от Execute Command (содержит path и duration) ===
+  let videoPath = null;
+  let videoDuration = null;
+  const remainingStdouts = [];
+  for (const s of stdouts) {
+    if (s.includes('{') && s.includes('"path"')) {
+      try {
+        const parsed = JSON.parse(s);
+        if (parsed.path) {
+          videoPath = parsed.path;
+          videoDuration = parsed.duration != null ? parseFloat(parsed.duration) : null;
+          continue;
+        }
+      } catch (e) {}
+    }
+    remainingStdouts.push(s);
+  }
+
+  // === Ищем JSON с сегментами среди оставшихся stdout ===
+  let stdout = remainingStdouts.find(
+    (s) => s.includes('{') && (s.includes('segments') || s.includes('NEW'))
+  );
+  if (!stdout) stdout = remainingStdouts[0] || '';
+
+  // ==================== ДЕТЕРМИНИРОВАННОЕ ФОНОВОЕ ИЗОБРАЖЕНИЕ ====================
+  const backgroundImages = [
+    '/videos/image/1.jpg', '/videos/image/2.jpg', '/videos/image/3.jpg',
+    '/videos/image/4.jpg', '/videos/image/5.jpg', '/videos/image/6.jpg',
+    '/videos/image/7.jpg', '/videos/image/8.jpg', '/videos/image/9.jpg',
+    '/videos/image/10.jpg', '/videos/image/11.jpg', '/videos/image/12.jpg',
+    '/videos/image/13.jpg', '/videos/image/14.jpg', '/videos/image/15.jpg',
+    '/videos/image/16.jpg', '/videos/image/17.jpg', '/videos/image/18.jpg',
+    '/videos/image/19.jpg', '/videos/image/20.jpg', '/videos/image/21.jpg',
+    '/videos/image/1.png', '/videos/image/2.png', '/videos/image/3.png',
+    '/videos/image/4.png', '/videos/image/5.png'
+  ];
+  const imagePath = backgroundImages[templateId % backgroundImages.length];
+
+  // ==================== ПАРСИНГ СЕГМЕНТОВ ====================
+  const clipData = $('Prepare Clip Path').first().json;
+  if (!clipData) throw new Error('Could not retrieve data from "Prepare Clip Path" node');
+
+  const clipPath = clipData.clipPath;
+  const startStr = clipData.start;
+  const endStr = clipData.end;
+  if (!clipPath || !startStr || !endStr) throw new Error('Missing clipPath, start or end');
+
+  function splitJsonConcatenated(str) {
+    let firstObjStr = '';
+    let depth = 0, inString = false, escape = false, startIdx = -1;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (!inString && ch === '{') {
+        if (depth === 0) startIdx = i;
+        depth++;
+      } else if (!inString && ch === '}') {
+        depth--;
+      } else if (ch === '"' && !escape) {
+        inString = !inString;
+      } else if (ch === '\\' && !escape) {
+        escape = true;
+        continue;
+      }
+      if (escape) escape = false;
+      if (startIdx !== -1) firstObjStr += ch;
+      if (depth === 0 && startIdx !== -1 && i > startIdx) break;
+    }
+    if (!firstObjStr) throw new Error('Could not find first JSON object');
+    const firstObj = JSON.parse(firstObjStr);
+    const remainingStr = str.substring(startIdx + firstObjStr.length).trim();
+    if (!remainingStr) throw new Error('No second JSON object found');
+    const secondObj = JSON.parse(remainingStr);
+    return [firstObj, secondObj];
+  }
+
+  let xywhData = null, typeData = null, hasSegmentsData = false;
+  try {
+    if (stdout && stdout.includes('{')) {
+      const [first, second] = splitJsonConcatenated(stdout);
+      if (first.segments) {
+        xywhData = first;
+        typeData = second;
+      } else if (second.segments) {
+        xywhData = second;
+        typeData = first;
+      }
+      if (xywhData && typeData && typeData.NEW) hasSegmentsData = true;
+    }
+  } catch (e) {
+    hasSegmentsData = false;
+  }
+
+  const xywhSegments = hasSegmentsData ? (xywhData.segments || []) : [];
+  const typeSegments = hasSegmentsData ? (typeData.NEW || []) : [];
+
+  function timeToSeconds(t) {
+    const parts = t.split(':').map(Number);
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return 0;
+  }
+
+  const clipStart = timeToSeconds(startStr);
+  const clipEnd = timeToSeconds(endStr);
+  const clipDuration = clipEnd - clipStart;
+
+  function findOverlappingSegment(segments, timeStart, timeEnd) {
+    let best = null;
+    let bestOverlap = 0;
+    for (const seg of segments) {
+      let segStart = seg.start,
+        segEnd = seg.end;
+      if (typeof segStart === 'string') segStart = timeToSeconds(segStart);
+      if (typeof segEnd === 'string') segEnd = timeToSeconds(segEnd);
+      if (segStart >= timeEnd || segEnd <= timeStart) continue;
+      const overlap = Math.min(segEnd, timeEnd) - Math.max(segStart, timeStart);
+      if (overlap > bestOverlap) {
+        bestOverlap = overlap;
+        best = seg;
+      }
+    }
+    return best;
+  }
+
+  const contentTypeSegment = hasSegmentsData
+    ? findOverlappingSegment(typeSegments, clipStart, clipEnd)
+    : null;
+  let contentType = contentTypeSegment ? contentTypeSegment.content_type : 'WEBCAM';
+
+  // === ОПТИМИЗИРОВАННЫЙ BLUR ===
+  const BLUR_FILTER =
+    'scale=135:-2:flags=bilinear,' +
+    'gblur=sigma=2:steps=1,' +
+    'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1';
+
+  const IMAGE_BG_BLUR =
+    'scale=270:-2:flags=bilinear,' +
+    'gblur=sigma=3:steps=1:threads=12,' +
+    'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1';
+  const IMAGE_BG_DARKEN = 'eq=brightness=-0.18';
+
+  const HUE_SHIFT = ((templateId * 137) % 360);
+  const STILL_HUE_FILTER = BLUR_FILTER + `,hue=h=${HUE_SHIFT}`;
+
+  // ==================== ШАБЛОННОЕ КАДРИРОВАНИЕ WEBCAM (80 вариантов) ====================
+  function getTemplateCropSettings(tplId) {
+    const id = Math.abs(Number(tplId) || 0);
+    const idx = id % 80;
+
+    const insetXArr = [2, 8, 15, 22, 30];
+    const insetYArr = [2, 10, 20, 30];
+    const zoomArr   = [0.85, 0.95, 1.05, 1.15];
+
+    const zoomIdx   = idx % 4;
+    const insetYIdx = Math.floor(idx / 4) % 4;
+    const insetXIdx = Math.floor(idx / 16) % 5;
+
+    return {
+      insetX: insetXArr[insetXIdx],
+      insetY: insetYArr[insetYIdx],
+      zoom: zoomArr[zoomIdx],
+    };
+  }
+
+  const templateCrop = getTemplateCropSettings(templateId);
+  const MIN_MARGIN = 20;
+
+  function buildTemplateCropBox(bboxPx) {
+    const { x, y, width, height } = bboxPx;
+    let effectiveInsetX = templateCrop.insetX * templateCrop.zoom;
+    let effectiveInsetY = templateCrop.insetY * templateCrop.zoom;
+    if (effectiveInsetX < MIN_MARGIN) effectiveInsetX = MIN_MARGIN;
+    if (effectiveInsetY < MIN_MARGIN) effectiveInsetY = MIN_MARGIN;
+    const maxInsetX = Math.floor(width * 0.35);
+    const maxInsetY = Math.floor(height * 0.35);
+    effectiveInsetX = Math.min(effectiveInsetX, maxInsetX);
+    effectiveInsetY = Math.min(effectiveInsetY, maxInsetY);
+
+    let cropX = Math.max(0, Math.min(x + effectiveInsetX, x + width - 1));
+    let cropY = Math.max(0, Math.min(y + effectiveInsetY, y + height - 1));
+    const minCropW = Math.max(32, Math.floor(width * 0.3));
+    const minCropH = Math.max(32, Math.floor(height * 0.3));
+    let cropW = Math.max(minCropW, Math.min(width - 2 * effectiveInsetX, (x + width) - cropX));
+    let cropH = Math.max(minCropH, Math.min(height - 2 * effectiveInsetY, (y + height) - cropY));
+
+    cropX = Math.round(cropX);
+    cropY = Math.round(cropY);
+    cropW = Math.round(cropW);
+    cropH = Math.round(cropH);
+
+    return { cropX, cropY, cropW, cropH };
+  }
+
+  function buildWebcamScaleFilter(targetW, targetH) {
+    return (
+      `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,` +
+      `crop=${targetW}:${targetH},setsar=1`
+    );
+  }
+
+  let webcamBbox = null,
+    webcamTopBorder = null,
+    webcamBottomBorder = null;
+
+  if (hasSegmentsData && (contentType === 'GAME' || contentType === 'WEBCAMGAME')) {
+    const webcamSegment = findOverlappingSegment(xywhSegments, clipStart, clipEnd);
+    if (!webcamSegment || !webcamSegment.webcam)
+      throw new Error('No webcam coordinates found for the given clip interval');
+    webcamBbox = webcamSegment.webcam;
+    const cropBox = buildTemplateCropBox(webcamBbox);
+    webcamBbox.cropX = cropBox.cropX;
+    webcamBbox.cropY = cropBox.cropY;
+    webcamBbox.cropW = cropBox.cropW;
+    webcamBbox.cropH = cropBox.cropH;
+  }
+
+  function buildCropFilter(bboxPx) {
+    if (bboxPx.cropW && bboxPx.cropH && bboxPx.cropX !== undefined && bboxPx.cropY !== undefined)
+      return `crop=${bboxPx.cropW}:${bboxPx.cropH}:${bboxPx.cropX}:${bboxPx.cropY}`;
+    const cropBox = buildTemplateCropBox(bboxPx);
+    return `crop=${cropBox.cropW}:${cropBox.cropH}:${cropBox.cropX}:${cropBox.cropY}`;
+  }
+
+  // ==================== МАССИВЫ ДЛЯ ДЕТЕРМИНИРОВАННОГО ВЫБОРА ====================
+  const webcamOnlyStyles = [];
+  webcamOnlyStyles.push({ scale: '1080:-1', pad: '1080:1920:(ow-iw)/2:(oh-ih)/2' });
+  webcamOnlyStyles.push({ scale: '1080:-1', pad: '1080:1920:(ow-iw)/2:(oh-ih)/4' });
+  for (let h = 540; h <= 1500; h += 30) {
+    webcamOnlyStyles.push({ scale: `1080:${h}`, pad: '1080:1920:(ow-iw)/2:(oh-ih)/2' });
+    webcamOnlyStyles.push({ scale: `1080:${h}`, pad: '1080:1920:(ow-iw)/2:(oh-ih)/4' });
+  }
+
+  const webcamTopHeights = [];
+  for (let h = 240; h <= 640; h += 5) webcamTopHeights.push(Math.round(h * 1.5));
+  if (webcamTopHeights.length > 80) webcamTopHeights.length = 80;
+
+  const videoWebcamHeights = [];
+  for (let h = 600; h <= 900; h += 30) videoWebcamHeights.push(h);
+
+  const styleIndex = templateId % webcamOnlyStyles.length;
+  const topHIndex = templateId % webcamTopHeights.length;
+  const videoHeightIndex = templateId % videoWebcamHeights.length;
+
+  const outputPath = clipPath.replace(/\.mp4$/i, '_vertical.mp4');
+  let ffmpegCommand = '';
+  let gameMode = null;
+
+  const backgroundStyles = ['blur', 'black', 'image'];
+  if (videoPath) backgroundStyles.push('video');
+  backgroundStyles.push('hue_static');
+  const chosenBackgroundStyle = backgroundStyles[templateId % backgroundStyles.length];
+
+  const VIDEO_ENCODE = '-progress /tmp/ffmpeg_progress.log -c:v libx264 -preset ultrafast -crf 23';
+  const AUDIO_ENCODE = '-c:a aac -b:a 128k';
+  const FFMPEG_SPEED_FLAGS = '-filter_complex_threads 12 -threads 12';
+
+  function wrapCommand(cmd) {
+    return `timeout 600 ${cmd}`;
+  }
+
+  // ==================== РАСЧЁТ СЛУЧАЙНОГО СТАРТА ФОНОВОГО ВИДЕО ====================
+  let randomStart = null;
+  if (videoPath && chosenBackgroundStyle === 'video' && videoDuration && videoDuration > clipDuration) {
+    const maxStart = videoDuration - clipDuration;
+    randomStart = Math.floor(Math.random() * maxStart * 1000) / 1000;
+  }
+
+  // ==================== WEBCAM ====================
+  if (contentType === 'WEBCAM') {
+    const style = webcamOnlyStyles[styleIndex];
+    let yExpr = style.pad.includes('(oh-ih)/2') ? '(H-overlay_h)/2' : '(H-overlay_h)/4';
+    const xExpr = '(W-overlay_w)/2';
+    const scaleParts = style.scale.split(':');
+    const targetWidth = parseInt(scaleParts[0], 10);
+    const targetHeight = scaleParts[1] === '-1' ? null : parseInt(scaleParts[1], 10);
+    let videoFilter =
+      targetHeight === null
+        ? `scale=${targetWidth}:-1`
+        : `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=increase,crop=${targetWidth}:${targetHeight}`;
+    const originalWidth = clipData.width || 1920;
+    const originalHeight = clipData.height || 1080;
+    let actualHeight;
+    if (targetHeight === null) actualHeight = Math.round(originalHeight * (targetWidth / originalWidth));
+    else actualHeight = targetHeight;
+    const bgHeight = 1920;
+    let yPos = style.pad.includes('(oh-ih)/2') ? (bgHeight - actualHeight) / 2 : (bgHeight - actualHeight) / 4;
+    yPos = Math.round(yPos);
+    webcamTopBorder = yPos;
+    webcamBottomBorder = yPos + actualHeight - 1;
+
+    let cmd = '';
+    if (chosenBackgroundStyle === 'blur') {
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+        `"[0:v]split[original][fg]; ` +
+        `[original]${BLUR_FILTER}[bg]; ` +
+        `[fg]${videoFilter}[video]; ` +
+        `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+        `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    } else if (chosenBackgroundStyle === 'black') {
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+        `"[0:v]${videoFilter}[video]; ` +
+        `color=c=black:size=1080x1920[bg]; ` +
+        `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+        `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    } else if (chosenBackgroundStyle === 'image') {
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -loop 1 -i "${imagePath}" -filter_complex ` +
+        `"[1:v]setpts=PTS-STARTPTS,${IMAGE_BG_BLUR},${IMAGE_BG_DARKEN}[bg]; ` +
+        `[0:v]${videoFilter}[video]; ` +
+        `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+        `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    } else if (chosenBackgroundStyle === 'video') {
+      // ==================== WEBCAM + VIDEO BG: видео на весь фон, вебка поверх по центру ====================
+      if (!videoPath) throw new Error('No video path available for background');
+
+      const bgInputOpts = randomStart !== null
+        ? `-i "${videoPath}"`
+        : `-stream_loop -1 -i "${videoPath}"`;
+      const bgFilterChain = randomStart !== null
+        ? `trim=start=${randomStart}:duration=${clipDuration},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,eq=brightness=-0.15[bg_video]`
+        : `setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,eq=brightness=-0.15[bg_video]`;
+
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" ${bgInputOpts} -filter_complex ` +
+        `"[0:v]${videoFilter}[web]; ` +
+        `[1:v]${bgFilterChain}; ` +
+        `[bg_video][web]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p[out]" ` +
+        `-map "[out]" -map 0:a ${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    } else if (chosenBackgroundStyle === 'hue_static') {
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+        `"[0:v]split[bg_src][fg]; ` +
+        `[bg_src]select='eq(n,0)',loop=-1:1:0,setpts=PTS-STARTPTS,${STILL_HUE_FILTER}[bg]; ` +
+        `[fg]${videoFilter}[video]; ` +
+        `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+        `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    }
+    ffmpegCommand = wrapCommand(cmd);
+  }
+  // ==================== GAME (ВЕБКА ВВЕРХУ, ИГРА ВНИЗУ С ЗАБЛЮРЕННОЙ ВЕБКОЙ) ====================
+  else if (contentType === 'GAME') {
+    if (!webcamBbox) throw new Error('Webcam bbox missing for GAME type');
+    const cropFilter = buildCropFilter(webcamBbox);
+    const topH = webcamTopHeights[topHIndex];
+    const bottomH = 1920 - topH;
+
+    // ==================== GAME MODES: 40 crop_fit + 40 simple_fill = 80 вариантов ====================
+    function buildGameModes(bH, srcW, srcH) {
+      const modes = [];
+
+      // --- Режим A: crop_fit (40 вариантов) ---
+      const cropWidths = [
+        1080, 1094, 1108, 1122, 1136,
+        1150, 1164, 1178, 1192, 1206,
+        1220, 1234, 1248, 1262, 1276,
+        1290, 1304, 1318, 1332, 1346,
+        1360, 1374, 1388, 1402, 1416,
+        1430, 1444, 1458, 1472, 1486,
+        1500, 1514, 1528, 1542, 1556,
+        1570, 1584, 1598, 1612, 1632
+      ];
+
+      for (let i = 0; i < cropWidths.length; i++) {
+        const cropW = cropWidths[i];
+        const evenCropW = cropW % 2 === 0 ? cropW : cropW - 1;
+        const cropX = Math.round((srcW - evenCropW) / 2);
+        const evenCropX = cropX % 2 === 0 ? cropX : cropX - 1;
+        const scaledH_cf = Math.round(Math.round(srcH * 1080 / evenCropW / 2) * 2);
+        let filterCf;
+        if (scaledH_cf > bH) {
+          const cropTopCf = Math.round((scaledH_cf - bH) / 2);
+          const evenCropTopCf = cropTopCf % 2 === 0 ? cropTopCf : cropTopCf - 1;
+          filterCf = `crop=${evenCropW}:${srcH}:${evenCropX}:0,scale=1080:-2,crop=1080:${bH}:0:${evenCropTopCf}`;
+        } else {
+          filterCf = `crop=${evenCropW}:${srcH}:${evenCropX}:0,scale=1080:-2,pad=1080:${bH}:0:0:black`;
+        }
+        modes.push({
+          name: 'crop_fit',
+          cropW: evenCropW,
+          cropX: evenCropX,
+          scaledH: scaledH_cf,
+          filter: filterCf
+        });
+      }
+
+      // --- Режим B: simple_fill (40 вариантов, все одинаковые) ---
+      const scaledW_sf = Math.round(Math.round(srcW / srcH * bH / 2) * 2);
+      const centerCropX_sf = Math.round((scaledW_sf - 1080) / 2);
+      const evenCenterCropX_sf = centerCropX_sf % 2 === 0 ? centerCropX_sf : centerCropX_sf - 1;
+      for (let i = 0; i < 40; i++) {
+        modes.push({
+          name: 'simple_fill',
+          cropX: evenCenterCropX_sf,
+          filter: `scale=-2:${bH},crop=1080:${bH}:${evenCenterCropX_sf}:0`
+        });
+      }
+
+      return modes; // 40 + 40 = 80
+    }
+
+    const origW = clipData.width || 1920;
+    const origH = clipData.height || 1080;
+    const gameModes = buildGameModes(bottomH, origW, origH);
+    const modeIndex = templateId % gameModes.length;
+    gameMode = gameModes[modeIndex];
+
+    // ==================== РАСЧЁТ BBOX ВЕБКИ В GAME-КАДРЕ ====================
+    let bx, by, bw, bh;
+
+    if (gameMode.name === 'crop_fit') {
+      const sx = 1080 / gameMode.cropW;
+      const sy = gameMode.scaledH / origH;
+      const xInCrop = webcamBbox.x - gameMode.cropX;
+      bx = Math.round(xInCrop * sx);
+      const cropTopCf = gameMode.scaledH > bottomH ? Math.round((gameMode.scaledH - bottomH) / 2) : 0;
+      by = Math.round(webcamBbox.y * sy) - cropTopCf;
+      bw = Math.round(webcamBbox.width * sx);
+      bh = Math.round(webcamBbox.height * sy);
+    } else { // simple_fill
+      const s = bottomH / origH;
+      const cropX_sf = gameMode.cropX;
+      bx = Math.round(webcamBbox.x * s) - cropX_sf;
+      by = Math.round(webcamBbox.y * s);
+      bw = Math.round(webcamBbox.width * s);
+      bh = Math.round(webcamBbox.height * s);
+    }
+
+    // ==================== ВИДИМАЯ ОБЛАСТЬ ВЕБКИ В GAME-КАДРЕ ====================
+    const MIN_OVERLAP_PX = 60;
+    const visLeft   = Math.max(bx, 0);
+    const visTop    = Math.max(by, 0);
+    const visRight  = Math.min(bx + bw, 1080);
+    const visBottom = Math.min(by + bh, bottomH);
+    const visW = visRight - visLeft;
+    const visH = visBottom - visTop;
+
+    const webcamVisibleInFrame = visW >= MIN_OVERLAP_PX && visH >= MIN_OVERLAP_PX;
+
+    bx = visLeft;
+    by = visTop;
+    bw = visW;
+    bh = visH;
+
+    bx = bx % 2 === 0 ? bx : bx - 1;
+    by = by % 2 === 0 ? by : by - 1;
+    bw = bw % 2 === 0 ? bw : bw - 1;
+    bh = bh % 2 === 0 ? bh : bh - 1;
+    bw = Math.max(2, Math.min(bw, 1080 - bx));
+    bh = Math.max(2, Math.min(bh, bottomH - by));
+
+    const WEBCAM_BLUR_SIGMA = 15;
+
+    let cmd = '';
+
+    if (webcamVisibleInFrame) {
+      const webcamBlurFilter =
+        `crop=${bw}:${bh}:${bx}:${by},` +
+        `gblur=sigma=${WEBCAM_BLUR_SIGMA}:steps=2,` +
+        `crop=${bw}:${bh}`;
+
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+        `"[0:v]split[full][wc];` +
+        `[wc]${cropFilter},scale=1080:${topH}:force_original_aspect_ratio=increase,crop=1080:${topH}[web];` +
+        `[full]${gameMode.filter},fps=30[game_raw];` +
+        `[game_raw]split[game_bg][game_blur_src];` +
+        `[game_blur_src]${webcamBlurFilter}[wc_blurred];` +
+        `[game_bg][wc_blurred]overlay=${bx}:${by}[game];` +
+        `[web][game]vstack=inputs=2,scale=1080:1920,fps=30[out]" ` +
+        `-map "[out]" -map 0:a ${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    } else {
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+        `"[0:v]split[full][wc];` +
+        `[wc]${cropFilter},scale=1080:${topH}:force_original_aspect_ratio=increase,crop=1080:${topH}[web];` +
+        `[full]${gameMode.filter},fps=30[game];` +
+        `[web][game]vstack=inputs=2,scale=1080:1920,fps=30[out]" ` +
+        `-map "[out]" -map 0:a ${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    }
+
+    ffmpegCommand = wrapCommand(cmd);
+    webcamTopBorder = 0;
+    webcamBottomBorder = topH - 1;
+  }
+  // ==================== WEBCAMGAME ====================
+  else if (contentType === 'WEBCAMGAME') {
+    if (!webcamBbox) throw new Error('Webcam bbox missing for WEBCAMGAME type');
+    const cropFilter = buildCropFilter(webcamBbox);
+
+    let cmd = '';
+    if (chosenBackgroundStyle === 'video') {
+      // ==================== WEBCAMGAME + VIDEO BG: видео на весь фон, вебка поверх по центру ====================
+      if (!videoPath) throw new Error('No video path available for background');
+
+      const style = webcamOnlyStyles[styleIndex];
+      const scaleParts = style.scale.split(':');
+      const targetWidth = parseInt(scaleParts[0], 10);
+      const targetHeight = scaleParts[1] === '-1' ? null : parseInt(scaleParts[1], 10);
+      const cropW = webcamBbox.cropW;
+      const cropH = webcamBbox.cropH;
+      let actualHeight;
+      if (targetHeight === null) actualHeight = Math.round(cropH * (targetWidth / cropW));
+      else actualHeight = targetHeight;
+      const bgHeight = 1920;
+      let yPos = style.pad.includes('(oh-ih)/2') ? (bgHeight - actualHeight) / 2 : (bgHeight - actualHeight) / 4;
+      yPos = Math.round(yPos);
+      webcamTopBorder = yPos;
+      webcamBottomBorder = yPos + actualHeight - 1;
+
+      let videoFilter =
+        targetHeight === null
+          ? `scale=${targetWidth}:-1`
+          : `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=increase,crop=${targetWidth}:${targetHeight}`;
+
+      const yExpr = style.pad.includes('(oh-ih)/2') ? '(H-overlay_h)/2' : '(H-overlay_h)/4';
+      const xExpr = '(W-overlay_w)/2';
+
+      const bgInputOpts = randomStart !== null
+        ? `-i "${videoPath}"`
+        : `-stream_loop -1 -i "${videoPath}"`;
+      const bgFilterChain = randomStart !== null
+        ? `trim=start=${randomStart}:duration=${clipDuration},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,eq=brightness=-0.15[bg_video]`
+        : `setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,eq=brightness=-0.15[bg_video]`;
+
+      cmd =
+        `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" ${bgInputOpts} -filter_complex ` +
+        `"[0:v]${cropFilter}[cropped]; ` +
+        `[cropped]${videoFilter}[web]; ` +
+        `[1:v]${bgFilterChain}; ` +
+        `[bg_video][web]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p[out]" ` +
+        `-map "[out]" -map 0:a ${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+    } else {
+      const style = webcamOnlyStyles[styleIndex];
+      const scaleParts = style.scale.split(':');
+      const targetWidth = parseInt(scaleParts[0], 10);
+      const targetHeight = scaleParts[1] === '-1' ? null : parseInt(scaleParts[1], 10);
+      const cropW = webcamBbox.cropW;
+      const cropH = webcamBbox.cropH;
+      let actualHeight;
+      if (targetHeight === null) actualHeight = Math.round(cropH * (targetWidth / cropW));
+      else actualHeight = targetHeight;
+      const bgHeight = 1920;
+      let yPos;
+      if (style.pad.includes('(oh-ih)/2')) yPos = (bgHeight - actualHeight) / 2;
+      else if (style.pad.includes('(oh-ih)/4')) yPos = (bgHeight - actualHeight) / 4;
+      else yPos = (bgHeight - actualHeight) / 2;
+      yPos = Math.round(yPos);
+      webcamTopBorder = yPos;
+      webcamBottomBorder = yPos + actualHeight - 1;
+      let yExpr = style.pad.includes('(oh-ih)/2') ? '(H-overlay_h)/2' : '(H-overlay_h)/4';
+      const xExpr = '(W-overlay_w)/2';
+      let videoFilter =
+        targetHeight === null
+          ? `scale=${targetWidth}:-1`
+          : `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=increase,crop=${targetWidth}:${targetHeight}`;
+
+      if (chosenBackgroundStyle === 'blur') {
+        cmd =
+          `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+          `"[0:v]${cropFilter}[cropped]; ` +
+          `[cropped]split[bgcrop][fgcrop]; ` +
+          `[bgcrop]${BLUR_FILTER}[bg]; ` +
+          `[fgcrop]${videoFilter}[video]; ` +
+          `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+          `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+      } else if (chosenBackgroundStyle === 'black') {
+        cmd =
+          `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+          `"[0:v]${cropFilter}[cropped]; ` +
+          `[cropped]${videoFilter}[video]; ` +
+          `color=c=black:size=1080x1920[bg]; ` +
+          `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+          `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+      } else if (chosenBackgroundStyle === 'image') {
+        cmd =
+          `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -loop 1 -i "${imagePath}" -filter_complex ` +
+          `"[1:v]setpts=PTS-STARTPTS,${IMAGE_BG_BLUR},${IMAGE_BG_DARKEN}[bg]; ` +
+          `[0:v]${cropFilter}[cropped]; ` +
+          `[cropped]${videoFilter}[video]; ` +
+          `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+          `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+      } else if (chosenBackgroundStyle === 'hue_static') {
+        cmd =
+          `ffmpeg ${FFMPEG_SPEED_FLAGS} -y -i "${clipPath}" -filter_complex ` +
+          `"[0:v]${cropFilter}[cropped]; ` +
+          `[cropped]split[bgcrop][fgcrop]; ` +
+          `[bgcrop]select='eq(n,0)',loop=-1:1:0,setpts=PTS-STARTPTS,${STILL_HUE_FILTER}[bg]; ` +
+          `[fgcrop]${videoFilter}[video]; ` +
+          `[bg][video]overlay=${xExpr}:${yExpr}:format=auto,fps=30,format=yuv420p" ` +
+          `${VIDEO_ENCODE} ${AUDIO_ENCODE} -shortest "${outputPath}"`;
+      }
+    }
+    ffmpegCommand = wrapCommand(cmd);
+  } else {
+    throw new Error(`Unknown content type: ${contentType}`);
+  }
+
+  return [
+    {
+      json: {
+        ...clipData,
+        verticalCommand: ffmpegCommand,
+        verticalPath: outputPath,
+        webcamTopBorder,
+        webcamBottomBorder,
+        _debug: {
+          templateId,
+          contentType,
+          backgroundStyle: chosenBackgroundStyle,
+          gameMode: gameMode ? `${gameMode.name}[pad=${gameMode.padOffset}]` : null,
+          webcamBbox,
+          templateCrop,
+          webcamTopBorder,
+          webcamBottomBorder,
+          typeSegmentsUsed: typeSegments.length,
+          xywhSegmentsUsed: xywhSegments.length,
+          hasSegmentsData,
+          imagePathUsed: imagePath,
+          videoPathUsed: videoPath || null,
+          clipDuration,
+          hueShift: chosenBackgroundStyle === 'hue_static' ? HUE_SHIFT : null,
+          videoDuration,
+          randomStart,
+        },
+      },
+    },
+  ];
+} finally {
+  Math.random = originalRandom;
+}
